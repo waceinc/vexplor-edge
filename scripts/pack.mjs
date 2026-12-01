@@ -68,7 +68,7 @@ async function download(url, file) {
 
 /** Bundles one entry into one CommonJS file with the bundle fixes; returns rolldown's output chunk */
 async function bundleFile(input, file) {
-  const fixes = bundleFixes();
+  const fixes = bundleFixes([]);
   const build = await rolldown({ input, platform: 'node', external: (id) => id.startsWith('node:'), logLevel: 'silent', treeshake: true, plugins: [fixes.plugin] });
   const { output } = await build.generate({ format: 'cjs', codeSplitting: false });
   await build.close();
