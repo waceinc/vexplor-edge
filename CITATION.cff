@@ -28,6 +28,9 @@ identifiers:
   - type: doi
     value: 10.5281/zenodo.24732793
     description: "Version 1.3.3"
+  - type: doi
+    value: 10.5281/zenodo.24733624
+    description: "Version 1.4.0"
 keywords:
   - remote collector
   - Asset Administration Shell
