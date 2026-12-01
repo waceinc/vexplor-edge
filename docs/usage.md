@@ -286,6 +286,13 @@ taken from the message body like this:
 | `{"value": 61.2}` | The `value` field |
 | Text that is not JSON, such as `RUN` | The text as is |
 | JSON without `value`, such as `{"temp": 61.2}` | The whole body as text — refused by the server (`TypeMismatch`) when the data type is float or integer |
+| Any JSON, the tag has a **value path** (1.4.0 — AAS Studio 2.13.0) | The value the path picks: `data[0]` · `data.hr1` · `[-1].data[0]` (newest record of a batch). A number in text becomes a number for integer and float only; a path that finds nothing is sent as an error with the reason, never 0 |
+
+**One topic, several tags (1.4.0).** A gateway that sends all its registers as one JSON message (Teltonika "Data to
+Server" and the like) needs no converter script: in AAS Studio 2.13.0 or later, give each MQTT row of the collection
+link a value path — "Many from a pattern" with the value path template `data[{n}]` makes them at once. The read list
+carries the path in the tag's `fields` (`vxp_payloadPath`); the collector subscribes to the topic once. An older
+collector reads the whole message. Grammar and a Teltonika example: AAS Studio usage §8.
 
 **S7** (1.2.0 — AAS Studio 2.10.0 or later; a VEXPLOR extension binding, read only)
 

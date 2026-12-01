@@ -7,11 +7,15 @@
  *    tags are grouped by their interval (a tag's own intervalMs overrides the interface's).
  * Important: a reading that has not arrived yet (`pending`) makes no sample — no fake value in the time series.
  * Important: a login (`credentialRef`) is looked up in the credentials file for OPC UA and, since 1.1.0, MQTT.
+ * Important: an MQTT tag may name the value it takes from a JSON message (`fields.vxp_payloadPath`, since 1.4.0 — AAS
+ *    Studio 2.13.0). The reader is asked for `<topic>#payload=<path>` and the picked value is typed for the tag, exactly as
+ *    the server's own collector does (@aas/collector `readSourceOf` · `propertyValue`); a path that finds nothing is a
+ *    sample with an error, never 0 or an empty string.
  * Important: S7 and MC (since 1.2.0) and XGT (LS ELECTRIC, the release after 1.2.0) are VEXPLOR extension bindings,
  *    read only — Read Var, Batch Read and the XGT read request (0x0054) are the only frames their readers build. They have no login; the readers connect on the first read, so a PLC that is off makes
  *    failed reads (and the link's reconnect), not a failed open.
  */
-import type { AidInterface, ProtocolReader, ReadResult } from '@aas/collector';
+import { propertyValue, readSourceOf, type AidInterface, type ProtocolReader, type ReadResult } from '@aas/collector';
 
 export interface ReadListTag {
   tagId: string;
@@ -128,27 +132,39 @@ function valueOf(value: unknown): Sample['value'] {
   return JSON.stringify(value);
 }
 
-/** One reading result as a sample — undefined while no value has arrived yet (pending) */
-export function sampleOf(tag: ReadListTag, result: ReadResult, receivedAt: string): Sample | undefined {
+/** What the reader is asked for one tag — the address, or for MQTT with a value path `<topic>#payload=<path>` (1.4.0) */
+export function sourceOf(tag: ReadListTag, protocol?: string): string {
+  return protocol === undefined ? tag.address : readSourceOf(protocol, { href: tag.address, formFields: tag.fields });
+}
+
+/**
+ * One reading result as a sample — undefined while no value has arrived yet (pending). With the interface's protocol, a
+ * value an MQTT path picked is typed for the tag (1.4.0); every other value is sent as the reader returned it.
+ */
+export function sampleOf(tag: ReadListTag, result: ReadResult, receivedAt: string, protocol?: string): Sample | undefined {
   if (result.pending) return undefined;
+  const value = protocol === undefined ? result.value : propertyValue(protocol, { formFields: tag.fields, ...(tag.type !== undefined ? { type: tag.type } : {}) }, result.value);
   return {
     tagId: tag.tagId,
     observedAt: result.observedAt ?? receivedAt,
     receivedAt,
-    value: result.error ? null : valueOf(result.value),
+    value: result.error ? null : valueOf(value),
     ...(result.quality ? { quality: result.quality.slice(0, 64) } : {}),
     ...(result.error ? { error: result.error.slice(0, 512) } : {}),
   };
 }
 
-/** One reading of a group of tags as samples */
-export async function readGroup(reader: ProtocolReader, tags: readonly ReadListTag[], now: () => Date = () => new Date()): Promise<Sample[]> {
-  const results: ReadResult[] = await reader.read(tags.map((tag) => tag.address));
+/**
+ * One reading of a group of tags as samples. With the interface's protocol, MQTT tags that name a value path ask for it
+ * (1.4.0) — several tags may then share one topic; results come back in the order asked.
+ */
+export async function readGroup(reader: ProtocolReader, tags: readonly ReadListTag[], now: () => Date = () => new Date(), protocol?: string): Promise<Sample[]> {
+  const results: ReadResult[] = await reader.read(tags.map((tag) => sourceOf(tag, protocol)));
   const receivedAt = now().toISOString();
   const out: Sample[] = [];
   results.forEach((result, index) => {
     const tag = tags[index];
-    const sample = tag ? sampleOf(tag, result, receivedAt) : undefined;
+    const sample = tag ? sampleOf(tag, result, receivedAt, protocol) : undefined;
     if (sample) out.push(sample);
   });
   return out;
