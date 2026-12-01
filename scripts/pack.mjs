@@ -7,7 +7,7 @@
  *     npm run build && node scripts/pack.mjs --windows --no-linux   # Windows only — what a Windows machine can build
  *
  * 1. rolldown bundles dist/bin.js and everything it imports into one CommonJS file, with the rewrites in
- *    scripts/bundle-fixes.mjs. The same bundle of scripts/opcua-smoke.mjs then reads an OPC UA server from an empty
+ *    scripts/bundle-fixes.mjs (none from 1.3.3 — node-opcua 2.189.0 reads no file beside the code). The same bundle of scripts/opcua-smoke.mjs then reads an OPC UA server from an empty
  *    folder; the package is refused when it fails (2026-11-16 — a dependency that reads its own files at start-up).
  * 2. The packages that actually went into the bundle become THIRD-PARTY-NOTICES.txt and a CycloneDX SBOM — the list is
  *    what was bundled, not what package.json declares.
