@@ -2,51 +2,24 @@
  * Rewrites applied while bundling, for dependencies that read their own package files when they load.
  *
  * Inside the single executable there is no node_modules folder: a module that looks for its package.json at start-up
- * finds nothing and stops the collector. node-opcua 2.187 does this in two places that every `import 'node-opcua'`
- * runs (2026-10-18: the OPC UA readers failed on the factory PC while the source-level tests passed).
+ * finds nothing and stops the collector. node-opcua 2.187 did this in two places (2026-10-18: the OPC UA readers failed
+ * on the factory PC while the source-level tests passed); this file rewrote both from 1.3.2.
  *
- * Each fix names the file, the exact text and what replaces it. When the file is bundled and holds the text, the text
- * must occur exactly once; when a newer release changes the text the fix stops matching, and the OPC UA check in
- * pack.mjs (scripts/opcua-smoke.mjs, run from an empty folder) is what refuses the package.
+ * The list is empty from 1.3.3: node-opcua 2.189.0 reads no file beside the code when it loads (node-opcua#1922, fix
+ * 241026e). The mechanism stays so that a future dependency release that reads its files again can be patched with one
+ * entry while upstream fixes it. Each fix names the file, the exact text and what replaces it; the text must occur
+ * exactly once. Whether a fix is needed at all is decided by the OPC UA check in pack.mjs (scripts/opcua-smoke.mjs, run
+ * from an empty folder), which refuses the package when the bundled reader cannot read a server.
  */
-import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-
 /** @typedef {{ file: string, find: string, replace: (moduleId: string) => string, why: string }} BundleFix */
 
-/** The package.json of the package that holds a bundled file */
-function manifestOf(moduleId) {
-  let dir = dirname(moduleId);
-  for (;;) {
-    try {
-      const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
-      if (typeof manifest.name === 'string') return manifest;
-    } catch {
-      // not here — go up
-    }
-    const parent = dirname(dir);
-    if (parent === dir) throw new Error(`no package.json above ${moduleId}`);
-    dir = parent;
-  }
-}
-
-/** @type {BundleFix[]} */
-export const BUNDLE_FIXES = [
-  {
-    file: 'node-opcua-server/dist/opcua_server.js',
-    find: 'JSON.parse(fs.readFileSync(path.join(here, "..", "package.json"), "utf8"))\n    .version',
-    // The version is read at build time from the file the bundle came from — still the real version, never "unknown"
-    replace: (moduleId) => JSON.stringify(manifestOf(moduleId).version),
-    why: 'the server reads its own version from ../package.json when it loads',
-  },
-  {
-    file: 'node-opcua-address-space/distHelpers/get_address_space_fixture.js',
-    find: 'const packageRoot = findPackageRoot(here);',
-    // Test fixtures only; the collector never loads one. The lookup throws when nothing above holds a package.json
-    replace: () => 'const packageRoot = here;',
-    why: 'a test helper looks for the package root when it loads and throws when there is none',
-  },
-];
+/**
+ * Empty from 1.3.3 — node-opcua 2.189.0 needs no rewrite. 1.3.2 rewrote, for node-opcua 2.187.31:
+ *  - node-opcua-server/dist/opcua_server.js: the server's version read from ../package.json when it loads
+ *  - node-opcua-address-space/distHelpers/get_address_space_fixture.js: the package-root lookup of a test helper
+ * @type {BundleFix[]}
+ */
+export const BUNDLE_FIXES = [];
 
 const normalize = (id) => id.replaceAll('\\', '/');
 
