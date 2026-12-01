@@ -124,7 +124,7 @@ export class InterfaceLink {
         if (busy || !reader) return;
         busy = true;
         const started = this.options.now().getTime();
-        this.timed(readGroup(reader, tags, this.options.now))
+        this.timed(readGroup(reader, tags, this.options.now, this.options.iface.protocol))
           .then((samples) => {
             if (generation !== this.generation) return;
             this.options.onSamples(samples);
@@ -193,7 +193,7 @@ export class InterfaceLink {
           if (busy || !current) return;
           busy = true;
           const started = this.options.now().getTime();
-          this.timed(readGroup(current, probe, this.options.now))
+          this.timed(readGroup(current, probe, this.options.now, this.options.iface.protocol))
             .then((samples) => generation === this.generation && this.judge(samples, undefined, this.options.now().getTime() - started))
             .catch((error: unknown) => generation === this.generation && this.judge([], message(error)))
             .finally(() => (busy = false));

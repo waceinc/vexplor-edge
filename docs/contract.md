@@ -102,6 +102,13 @@ What to read, already resolved from the AAS by the server. Response **200** `vex
 - `security` — `mode` (`None` · `Sign` · `SignAndEncrypt` for OPC UA; `None` · `TLS` otherwise), optional `policy`, and
   optional `credentialRef`. **The list never carries a password or a key.** `credentialRef` names a credential the
   installer stored on the edge machine; the edge looks it up locally.
+- An MQTT tag may carry a **value path** in `fields.vxp_payloadPath` (AAS Studio 2.13.0) — which value of a JSON message
+  the tag takes (`data[0]`, `data.hr1`, `[-1].data[0]`; grammar in AAS Studio's usage §8). `address` stays the topic, so
+  several tags may share one address with different paths. An edge that supports it sends the picked value, typed as
+  the tag's `type` asks (a number in text becomes a number only for `integer` and `float`), and sends a sample with an
+  `error` (`No value — …`) when the path finds nothing; it never sends 0 or an empty string in its place. An edge that
+  does not support it reads the whole message, as before — the field is additive, the contract version stays.
+  VEXPLOR Edge reads it from 1.4.0.
 
 An interface whose protocol the edge does not support is skipped and reported in the next batch's `status`.
 
