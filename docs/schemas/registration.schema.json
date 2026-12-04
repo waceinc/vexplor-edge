@@ -25,6 +25,16 @@
         },
         "contract": {
           "const": "vexplor.edge/1"
+        },
+        "signatures": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "ed25519",
+              "ml-dsa-65"
+            ]
+          },
+          "description": "Optional (§2.1). Signatures this server checks for the device. Absent means [\"ed25519\"]"
         }
       },
       "required": [

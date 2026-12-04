@@ -58,6 +58,28 @@ The first line is the contract name. Signing the body hash and the path — not 
 signature survive TLS-inspecting proxies. The register request is signed with the key it registers (proof that the edge
 holds the private key).
 
+### 2.1 Second signature — ML-DSA-65 (optional, added within `/1`)
+
+A device may also hold an ML-DSA-65 key (FIPS 204) and send a second signature, so a request stays provably the
+device's even against a future quantum computer. It is additive in the sense of §1.6:
+
+| Header | Value |
+|---|---|
+| `X-Edge-Signature-PQ` | `ml-dsa-65=` + base64url (no padding) of the 3309-byte ML-DSA-65 signature (pure ML-DSA, empty context) |
+
+- It signs the same seven-line text as `X-Edge-Signature`. `X-Edge-Signature` stays required — the second signature
+  is added to it, never used instead of it.
+- It is a header of its own, not a second value inside `X-Edge-Signature`, so a server that does not know it reads
+  `X-Edge-Signature` exactly as before.
+- The edge sends the public key once, at registration, as `publicKeyMlDsa65` (§3), and signs the register request with
+  both keys.
+- A server that supports it lists `ml-dsa-65` in the registration answer's `server.signatures`. From then on, for that
+  device, a missing or wrong second signature is answered 401 `SignatureInvalid`, the same as a wrong Ed25519
+  signature. A device registered without `publicKeyMlDsa65` is checked with Ed25519 only and the header is ignored.
+- A server that does not support it ignores the field and the header and leaves `server.signatures` out (read it as
+  `["ed25519"]`) — the edge then knows only Ed25519 protects its requests on that server.
+- `/1` has no key change. A device that should gain the second key registers again with a new code.
+
 **Worked example** (RFC 8032 §7.1 test key 1 — never use it for a real device):
 
 | | |
@@ -78,6 +100,9 @@ private key on the machine, and sends:
 Request `vexplor.edge.register/1` — `code`, `publicKey` (32 raw bytes, base64url), `device` (`name`, optional
 `hostname`, `software` `{name, version}`). Response **201** `vexplor.edge.registration/1` — `deviceId`, `registeredAt`,
 `server` (`tool`, `version`, `contract`), `limits`, `readList` (`path`, `pollSeconds`).
+
+Optional, §2.1: `publicKeyMlDsa65` (ML-DSA-65 public key, 1952 raw bytes, base64url) in the request, and
+`server.signatures` (e.g. `["ed25519", "ml-dsa-65"]`) in the response.
 
 The device belongs to the code's workspace and sees nothing else. A code that is unknown, used or expired answers 401
 `RegistrationCodeInvalid` — the server does not say which. The same public key cannot be registered twice (409
