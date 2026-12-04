@@ -25,6 +25,9 @@ afterAll(() => {
   for (const dir of made) rmSync(dir, { recursive: true, force: true });
 });
 
+/** ML-DSA arrived in Node 24.7 — the bundled runtime (24.22.3) has it; the Node 22 CI leg does not */
+const HAS_MLDSA = makeMlDsaKey() !== undefined;
+
 const mlDsaPublic = (pub: string): KeyObject => createPublicKey({ key: { kty: 'AKP', alg: 'ML-DSA-65', pub }, format: 'jwk' } as unknown as Parameters<typeof createPublicKey>[0]);
 const ed25519Public = (raw: string): KeyObject =>
   createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(raw, 'base64url')]), format: 'der', type: 'spki' });
@@ -69,20 +72,30 @@ function check(one: Seen, device: string, edPub: string, mlPub?: string): { ed: 
 }
 
 describe('the ML-DSA-65 key (contract §2.1)', () => {
-  it('this runtime makes one: a 1952-byte public key', () => {
+  it.skipIf(!HAS_MLDSA)('this runtime makes one: a 1952-byte public key', () => {
     const key = makeMlDsaKey();
     expect(key).toBeDefined();
     expect(Buffer.from(key!.publicKeyMlDsa65!, 'base64url').length).toBe(1952);
   });
 
-  it('a new identity has both keys', () => {
+  it.skipIf(HAS_MLDSA)('a runtime without ML-DSA makes an Ed25519-only identity and sends no second signature', async () => {
+    const identity = loadOrCreateIdentity(tempDir());
+    expect(identity.publicKeyMlDsa65).toBeUndefined();
+    await withServer(() => ({ status: 200, body: {} }), async (base, seen) => {
+      await new EdgeHttp({ server: base }).request(signerOf('dev_22', identity.privateKeyPem, identity.privateKeyMlDsaPem), 'GET', '/edge/v1/read-list');
+      expect(seen[0]!.headers['x-edge-signature']).toMatch(/^ed25519=/);
+      expect(seen[0]!.headers['x-edge-signature-pq']).toBeUndefined();
+    });
+  });
+
+  it.skipIf(!HAS_MLDSA)('a new identity has both keys', () => {
     const identity = loadOrCreateIdentity(tempDir());
     expect(Buffer.from(identity.publicKey, 'base64url').length).toBe(32);
     expect(identity.publicKeyMlDsa65).toBeDefined();
     expect(identity.privateKeyMlDsaPem).toContain('PRIVATE KEY');
   });
 
-  it('an identity that has not registered yet gains the key; a registered one never does (no key change in /1)', () => {
+  it.skipIf(!HAS_MLDSA)('an identity that has not registered yet gains the key; a registered one never does (no key change in /1)', () => {
     const { privateKey, publicKey } = generateKeyPairSync('ed25519');
     const old = { publicKey: publicKey.export({ format: 'der', type: 'spki' }).subarray(12).toString('base64url'), privateKeyPem: privateKey.export({ format: 'pem', type: 'pkcs8' }).toString() };
     const fresh = tempDir();
@@ -96,7 +109,7 @@ describe('the ML-DSA-65 key (contract §2.1)', () => {
 });
 
 describe('X-Edge-Signature-PQ', () => {
-  it('signs the same seven lines as X-Edge-Signature, and both verify', async () => {
+  it.skipIf(!HAS_MLDSA)('signs the same seven lines as X-Edge-Signature, and both verify', async () => {
     const identity = loadOrCreateIdentity(tempDir());
     await withServer(() => ({ status: 200, body: {} }), async (base, seen) => {
       const http = new EdgeHttp({ server: base });
@@ -107,7 +120,7 @@ describe('X-Edge-Signature-PQ', () => {
     });
   });
 
-  it('a changed body fails both signatures', async () => {
+  it.skipIf(!HAS_MLDSA)('a changed body fails both signatures', async () => {
     const identity = loadOrCreateIdentity(tempDir());
     await withServer(() => ({ status: 200, body: {} }), async (base, seen) => {
       await new EdgeHttp({ server: base }).request(signerOf('dev_pq', identity.privateKeyPem, identity.privateKeyMlDsaPem), 'POST', '/edge/v1/batches', { seq: 1 });
@@ -141,7 +154,7 @@ describe('registration', () => {
     return result!;
   };
 
-  it('sends publicKeyMlDsa65, signs the register request with both keys, and keeps what the server checks', async () => {
+  it.skipIf(!HAS_MLDSA)('sends publicKeyMlDsa65, signs the register request with both keys, and keeps what the server checks', async () => {
     const { agent, seen } = await register(['ed25519', 'ml-dsa-65']);
     const body = JSON.parse(seen[0]!.body.toString('utf8')) as { publicKey: string; publicKeyMlDsa65?: string };
     expect(body.publicKeyMlDsa65).toBe(agent.identity.publicKeyMlDsa65);
