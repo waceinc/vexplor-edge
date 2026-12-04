@@ -44,6 +44,10 @@
         "name",
         "software"
       ]
+    },
+    "publicKeyMlDsa65": {
+      "type": "string",
+      "description": "Optional (§2.1). ML-DSA-65 public key, 1952 raw bytes, base64url without padding"
     }
   },
   "required": [
