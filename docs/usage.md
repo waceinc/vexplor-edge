@@ -1012,7 +1012,7 @@ flow.
 | **Read only** | No code writes to a PLC or controller. Reading uses the same libraries as the collector inside AAS Studio |
 | **Outbound only** | Only to the server address on 443 (or a proxy). It opens no port; the server has no way into the factory |
 | **Approved list only** | Only the list a person approved. A changed list is not read until it is approved again |
-| **Every request signed** | An Ed25519 key is made on the PC at registration and signs every request. The private key never leaves the PC |
+| **Every request signed** | An Ed25519 key is made on the PC at registration and signs every request. From 1.5.0 a post-quantum ML-DSA-65 key is made too and signs every request as well, where the server checks it (contract §2.1). The private keys never leave the PC |
 | **Passwords stay on the PC** | PLC passwords are only in a file on the factory PC; the server, equipment files and read list carry only a name |
 | **No remote stop** | The server sends the collector no commands. Revoking means the server refuses its requests; the collector stops by itself |
 | **No automatic install** | New versions can only be announced; a person installs them |

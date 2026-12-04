@@ -2,7 +2,8 @@
  * Signed requests to the server (docs/edge-contract.md §2, §7) — the edge's only outbound connection.
  *
  * Every request carries X-Edge-Device, X-Edge-Timestamp, X-Edge-Nonce and an Ed25519 signature over seven lines: the
- * contract name, method, path with query, timestamp, nonce, device and the SHA-256 of the exact body bytes.
+ * contract name, method, path with query, timestamp, nonce, device and the SHA-256 of the exact body bytes. A device with
+ * an ML-DSA-65 key signs the same lines with it too, in X-Edge-Signature-PQ (§2.1); Ed25519 stays in every request.
  *
  * Important: through a proxy, an HTTP CONNECT tunnel to the server's host by name, then TLS end to end over it — the
  *    proxy carries bytes and cannot read or change a batch. Allow-lists on the proxy name the server host.
@@ -38,10 +39,12 @@ export interface EdgeHttpOptions {
 export interface Signer {
   device: string;
   key: KeyObject;
+  /** ML-DSA-65 key for the second signature (contract §2.1) */
+  pqKey?: KeyObject;
 }
 
-export function signerOf(device: string, privateKeyPem: string): Signer {
-  return { device, key: createPrivateKey(privateKeyPem) };
+export function signerOf(device: string, privateKeyPem: string, mlDsaPem?: string): Signer {
+  return { device, key: createPrivateKey(privateKeyPem), ...(mlDsaPem ? { pqKey: createPrivateKey(mlDsaPem) } : {}) };
 }
 
 /** The seven signed lines (contract §2) */
@@ -91,12 +94,14 @@ export class EdgeHttp {
     const sentAt = clock();
     const timestamp = Math.floor(sentAt / 1000);
     const nonce = randomBytes(16).toString('base64url');
-    const signature = sign(null, Buffer.from(signedText(method, target, timestamp, nonce, signer.device, bytes)), signer.key).toString('base64url');
+    const text = Buffer.from(signedText(method, target, timestamp, nonce, signer.device, bytes));
+    const signature = sign(null, text, signer.key).toString('base64url');
     const headers: Record<string, string> = {
       'x-edge-device': signer.device,
       'x-edge-timestamp': String(timestamp),
       'x-edge-nonce': nonce,
       'x-edge-signature': `ed25519=${signature}`,
+      ...(signer.pqKey ? { 'x-edge-signature-pq': `ml-dsa-65=${sign(null, text, signer.pqKey).toString('base64url')}` } : {}),
       ...(body === undefined ? {} : { 'content-type': 'application/json', 'content-length': String(bytes.length) }),
       ...extraHeaders,
     };

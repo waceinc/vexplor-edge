@@ -101,7 +101,7 @@ export class EdgeAgent {
   }
 
   private signer(): Signer {
-    return signerOf(this.identity.deviceId ?? 'register', this.identity.privateKeyPem);
+    return signerOf(this.identity.deviceId ?? 'register', this.identity.privateKeyPem, this.identity.privateKeyMlDsaPem);
   }
 
   /** Registers with a one-time code (first run only) */
@@ -111,12 +111,15 @@ export class EdgeAgent {
       schema: 'vexplor.edge.register/1',
       code,
       publicKey: this.identity.publicKey,
+      ...(this.identity.publicKeyMlDsa65 ? { publicKeyMlDsa65: this.identity.publicKeyMlDsa65 } : {}),
       // The PC's name goes along, so a person can tell collectors apart on the server's screen
       device: { name: this.options.config.name, hostname: hostname().slice(0, 200), software: SOFTWARE },
     });
-    const body = answer.body as { deviceId?: string; registeredAt?: string; limits?: Identity['limits']; code?: string } | undefined;
+    const body = answer.body as { deviceId?: string; registeredAt?: string; limits?: Identity['limits']; code?: string; server?: { signatures?: unknown } } | undefined;
     if (answer.status !== 201 || !body?.deviceId) throw new Error(`registration refused: ${answer.status} ${body?.code ?? ''}`.trim());
-    this.identity = { ...this.identity, deviceId: body.deviceId, ...(body.registeredAt ? { registeredAt: body.registeredAt } : {}), ...(body.limits ? { limits: body.limits } : {}) };
+    // Absent means Ed25519 only (contract §2.1) — the server did not take the second key
+    const signatures = Array.isArray(body.server?.signatures) ? body.server.signatures.filter((s): s is string => typeof s === 'string') : ['ed25519'];
+    this.identity = { ...this.identity, deviceId: body.deviceId, serverSignatures: signatures, ...(body.registeredAt ? { registeredAt: body.registeredAt } : {}), ...(body.limits ? { limits: body.limits } : {}) };
     saveIdentity(this.options.config.stateDir, this.identity);
     return this.identity;
   }

@@ -42,6 +42,8 @@ export async function main(args: readonly string[]): Promise<number> {
       return 2;
     }
     const identity = await agent.register(code);
+    const pq = identity.serverSignatures?.includes('ml-dsa-65') ?? false;
+    log('info', pq ? 'requests are signed with Ed25519 and ML-DSA-65 (post-quantum); the server checks both' : identity.publicKeyMlDsa65 ? 'requests are signed with Ed25519 and ML-DSA-65; this server checks Ed25519 only' : 'requests are signed with Ed25519 (this runtime has no ML-DSA)');
     const state = await agent.approvalState();
     log(
       'info',

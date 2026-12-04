@@ -79,6 +79,7 @@ device's even against a future quantum computer. It is additive in the sense of 
 - A server that does not support it ignores the field and the header and leaves `server.signatures` out (read it as
   `["ed25519"]`) — the edge then knows only Ed25519 protects its requests on that server.
 - `/1` has no key change. A device that should gain the second key registers again with a new code.
+- VEXPLOR Edge sends it from 1.5.0; VEXPLOR Logic Studio checks it from 1.42.4.
 
 **Worked example** (RFC 8032 §7.1 test key 1 — never use it for a real device):
 
