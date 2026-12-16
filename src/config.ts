@@ -7,7 +7,11 @@
  *       "proxy": "http://proxy.plant.local:3128",   // optional, HTTP CONNECT
  *       "caFile": "corp-ca.pem",                    // optional, a private certificate authority for the server
  *       "credentialsFile": "credentials.json",      // optional, { "<endpoint>": { "userName", "password" } }
+ *                                                   //   or { "<name>": { "userName", "password", "endpoints": [...] } }
+ *       "minIntervalMs": 100,                       // shortest read interval a read list may set (1.6.0)
  *       "opcua": { "pkiDir": "...", "trustFirstUse": false,
+ *                  "minimumMode": "None",           // weakest security mode a read list may ask for (1.6.0)
+ *                  "allowPasswordOverNone": false,  // send a user name and password over mode None (1.6.0)
  *                  "mode": "poll",                  // or "subscribe": the PLC reports changes only (lead request §6 H4)
  *                  "deadband": 0,                   // subscribe: absolute, analog (float) tags only — smaller changes not sent
  *                  "resendMs": 300000 }             // subscribe: an unchanged value is sent again this often
@@ -16,9 +20,17 @@
  * Important: the server address must be https — plain http only for this machine (tests). The edge refuses to start
  *    otherwise, rather than send signed batches in clear text over a factory network.
  * Important: relative paths are relative to the configuration file, not to wherever the service happens to start.
+ * Important: a file that is not JSON is reported by line and column only (1.6.0) — the parser's own message quotes the
+ *    text around the error, and these files hold passwords.
  */
 import { readFileSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
+
+import type { Credential } from './address.js';
+import { jsonErrorPlace } from './jsonerror.js';
+
+export type OpcUaMode = 'None' | 'Sign' | 'SignAndEncrypt';
+export const OPCUA_MODES: readonly OpcUaMode[] = ['None', 'Sign', 'SignAndEncrypt'];
 
 export interface EdgeConfig {
   server: string;
@@ -39,7 +51,13 @@ export interface EdgeConfig {
      * constant tag still shows as received and the server can tell "unchanged" from "not reading"
      */
     resendMs: number;
+    /** The weakest channel security a read list may ask for (1.6.0, default None); a weaker list does not open */
+    minimumMode: OpcUaMode;
+    /** Send a user name and password over a channel with mode None — readable on the network (1.6.0, default false) */
+    allowPasswordOverNone: boolean;
   };
+  /** The shortest read interval a read list may set (ms, 1.6.0, default 100); a shorter one is read at this */
+  minIntervalMs: number;
   /**
    * How often collected samples become a batch (ms). Default 5000 — 12 requests a minute, leaving most of the server's
    * per-device limit (60 a minute) to catch up after an outage
@@ -77,6 +95,33 @@ const modeOf = (value: unknown): 'poll' | 'subscribe' => {
   throw new EdgeConfigError('opcua.mode must be "poll" or "subscribe"');
 };
 
+const minimumModeOf = (value: unknown): OpcUaMode => {
+  if (value === undefined) return 'None';
+  if (OPCUA_MODES.includes(value as OpcUaMode)) return value as OpcUaMode;
+  throw new EdgeConfigError('opcua.minimumMode must be "None", "Sign" or "SignAndEncrypt"');
+};
+
+const flag = (value: unknown, name: string): boolean => {
+  if (value === undefined || typeof value === 'boolean') return value === true;
+  throw new EdgeConfigError(`${name} must be true or false`);
+};
+
+const intervalOf = (value: unknown): number => {
+  if (value === undefined) return 100;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 3_600_000) throw new EdgeConfigError('minIntervalMs must be an integer from 1 to 3600000');
+  return value;
+};
+
+/** JSON.parse that reports where a broken file breaks — never a piece of it */
+function parsed(json: string, file: string): unknown {
+  const text = withoutBom(json);
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new EdgeConfigError(`${file}: not valid JSON at ${jsonErrorPlace(text)}`);
+  }
+}
+
 const deadbandOf = (value: unknown): number => {
   if (value === undefined) return 0;
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) throw new EdgeConfigError('opcua.deadband must be a number ≥ 0');
@@ -85,12 +130,7 @@ const deadbandOf = (value: unknown): number => {
 
 /** Parses and checks the configuration; `file` resolves relative paths */
 export function parseEdgeConfig(json: string, file: string): EdgeConfig {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(withoutBom(json));
-  } catch (error) {
-    throw new EdgeConfigError(`${file}: not JSON — ${(error as Error).message}`);
-  }
+  const raw = parsed(json, file);
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw new EdgeConfigError(`${file}: expected an object`);
   const input = raw as Record<string, unknown>;
   const base = dirname(file);
@@ -134,7 +174,10 @@ export function parseEdgeConfig(json: string, file: string): EdgeConfig {
       mode: modeOf(opcua['mode']),
       deadband: deadbandOf(opcua['deadband']),
       resendMs: positive(opcua['resendMs'], 'opcua.resendMs', 300_000),
+      minimumMode: minimumModeOf(opcua['minimumMode']),
+      allowPasswordOverNone: flag(opcua['allowPasswordOverNone'], 'opcua.allowPasswordOverNone'),
     },
+    minIntervalMs: intervalOf(input['minIntervalMs']),
     flushIntervalMs: positive(input['flushIntervalMs'], 'flushIntervalMs', 5000),
     maxQueuedBatches: positive(input['maxQueuedBatches'], 'maxQueuedBatches', 100_000),
     maxQueueDays: positive(input['maxQueueDays'], 'maxQueueDays', 30),
@@ -146,14 +189,22 @@ export function loadEdgeConfig(file: string): EdgeConfig {
   return parseEdgeConfig(readFileSync(file, 'utf8'), file);
 }
 
-/** User names and passwords by endpoint — the read list names one by `credentialRef`, never carries it */
-export function loadCredentials(file: string | undefined): Map<string, { userName: string; password: string }> {
-  const out = new Map<string, { userName: string; password: string }>();
+/**
+ * User names and passwords by endpoint — the read list names one by `credentialRef`, never carries it. A login kept
+ * under a name instead of an address lists its addresses in `endpoints` (1.6.0); it is used for those only (address.ts).
+ */
+export function loadCredentials(file: string | undefined): Map<string, Credential> {
+  const out = new Map<string, Credential>();
   if (!file) return out;
-  const parsed = JSON.parse(withoutBom(readFileSync(file, 'utf8'))) as Record<string, { userName?: unknown; password?: unknown }>;
-  for (const [ref, entry] of Object.entries(parsed)) {
+  const input = parsed(readFileSync(file, 'utf8'), file);
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) throw new EdgeConfigError(`${file}: expected an object`);
+  for (const [ref, entry] of Object.entries(input as Record<string, { userName?: unknown; password?: unknown; endpoints?: unknown }>)) {
     if (typeof entry?.userName !== 'string' || typeof entry.password !== 'string') throw new EdgeConfigError(`${file}: ${ref} needs userName and password`);
-    out.set(ref, { userName: entry.userName, password: entry.password });
+    const { endpoints } = entry;
+    if (endpoints !== undefined && (!Array.isArray(endpoints) || endpoints.length === 0 || !endpoints.every((address) => typeof address === 'string' && address.trim() !== ''))) {
+      throw new EdgeConfigError(`${file}: ${ref}: endpoints must be a list of addresses`);
+    }
+    out.set(ref, { userName: entry.userName, password: entry.password, ...(endpoints ? { endpoints: endpoints as string[] } : {}) });
   }
   return out;
 }

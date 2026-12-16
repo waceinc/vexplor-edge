@@ -11,9 +11,15 @@
  *    a proxy, a server being upgraded, another program on the address — and stopping on it left a factory collector
  *    stopped for good after one 404 (site test, 2026-10-17).
  *
+ * Important: Retry-After (seconds or an HTTP date) is followed for at most 15 minutes (1.6.0); 0, a negative number, a
+ *    past date or anything else unreadable falls back to the backoff. Before, any number of seconds was taken — one
+ *    answer of 1 000 000 000 stopped sending for decades while the queue filled and dropped its oldest batches.
+ * Important: a queue file that is not a batch is set aside and the round goes on (1.6.0, queue.ts `take`).
+ *
  * Important: one round never sleeps. It returns when it must wait, with the time to wait — the agent keeps reading
  *    equipment meanwhile, so an outage costs no samples, only queue space.
  */
+import { batchAnswerOf, codeOf } from './bounds.js';
 import { ServerLink } from './health.js';
 import type { EdgeHttp, Signer } from './http.js';
 import type { DiskQueue } from './queue.js';
@@ -24,6 +30,17 @@ export type FlushResult =
   | { state: 'stopped'; sent: number; reason: string };
 
 const MAX_BACKOFF_MS = 300_000;
+export const MAX_RETRY_AFTER_MS = 15 * 60_000;
+
+/** A Retry-After header as a wait (ms, at most MAX_RETRY_AFTER_MS), or undefined when it gives no usable wait */
+export function retryAfterMs(value: string | undefined, now: number): number | undefined {
+  const text = value?.trim() ?? '';
+  let wait: number;
+  if (/^\d+(\.\d+)?$/.test(text)) wait = Number(text) * 1000;
+  else if (/^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(text)) wait = Date.parse(text) - now;
+  else return undefined;
+  return Number.isFinite(wait) && wait > 0 ? Math.min(Math.round(wait), MAX_RETRY_AFTER_MS) : undefined;
+}
 
 export class Sender {
   private failures = 0;
@@ -60,7 +77,8 @@ export class Sender {
     let sent = 0;
     let readListRevision: string | undefined;
     for (const name of this.queue.files()) {
-      const batch = this.queue.read(name);
+      const batch = this.queue.take(name);
+      if (!batch) continue;
       let answer;
       try {
         answer = await this.http.request(this.signer(), 'POST', '/edge/v1/batches', batch);
@@ -69,33 +87,33 @@ export class Sender {
         this.link.sendFailed(this.now(), `no answer: ${(error as Error).message}`);
         return { state: 'wait', sent, waitMs: this.backoffMs(), reason: `no answer: ${(error as Error).message}`, ...(readListRevision ? { readListRevision } : {}) };
       }
-      const body = answer.body as { code?: string; accepted?: number; rejected?: unknown[]; duplicate?: boolean; readListRevision?: string } | undefined;
+      const code = codeOf(answer.body);
       if (answer.status >= 200 && answer.status < 300) {
+        const body = batchAnswerOf(answer.body);
         this.queue.done(name);
         this.failures = 0;
         this.link.sendOk(this.now());
         sent += 1;
         this.stats.sent += 1;
-        this.stats.accepted += body?.accepted ?? 0;
-        this.stats.rejectedSamples += body?.rejected?.length ?? 0;
-        if (body?.duplicate) this.stats.duplicates += 1;
-        if (body?.readListRevision) readListRevision = body.readListRevision;
+        this.stats.accepted += body.accepted;
+        this.stats.rejectedSamples += body.rejected;
+        if (body.duplicate) this.stats.duplicates += 1;
+        if (body.readListRevision) readListRevision = body.readListRevision;
         continue;
       }
-      this.link.sendFailed(this.now(), `${answer.status} ${body?.code ?? ''}`.trim());
+      this.link.sendFailed(this.now(), `${answer.status} ${code}`.trim());
       if ([400, 413, 422].includes(answer.status)) {
         this.queue.refuse(name);
         this.stats.refused += 1;
         continue;
       }
-      const stops = answer.status === 403 || (answer.status === 401 && body?.code !== 'ClockSkew');
+      const stops = answer.status === 403 || (answer.status === 401 && code !== 'ClockSkew');
       if (!stops) {
         this.failures += 1;
-        const retryAfter = Number(answer.headers['retry-after']);
-        const waitMs = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : this.backoffMs();
-        return { state: 'wait', sent, waitMs, reason: `${answer.status} ${body?.code ?? ''}`.trim(), ...(readListRevision ? { readListRevision } : {}) };
+        const waitMs = retryAfterMs(answer.headers['retry-after'], this.now().getTime()) ?? this.backoffMs();
+        return { state: 'wait', sent, waitMs, reason: `${answer.status} ${code}`.trim(), ...(readListRevision ? { readListRevision } : {}) };
       }
-      return { state: 'stopped', sent, reason: `${answer.status} ${body?.code ?? ''}`.trim() };
+      return { state: 'stopped', sent, reason: `${answer.status} ${code}`.trim() };
     }
     return { state: 'idle', sent, ...(readListRevision ? { readListRevision } : {}) };
   }

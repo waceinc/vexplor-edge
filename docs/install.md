@@ -128,11 +128,29 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Server https:
 newer package): it stops the service, replaces the program and starts it again. Registration, approval and `edge.json`
 stay.
 
+**The data folder is taken over (1.6.0).** Windows lets any user make a folder in `C:\ProgramData` and makes them its
+owner, and an owner can always change its rights. So on install and on `-Upgrade` the installer makes Administrators the
+owner of `C:\ProgramData\VEXPLOR Edge` and of everything in it, replaces the folder's rules as a whole and resets every
+rule below it before granting the rights in the table — a folder someone made beforehand, or rights someone added later,
+do not stay.
+
 ## 4. Passwords and certificates
 
 - **PLC passwords** live in a credentials file on this PC, by endpoint — `{ "opc.tcp://10.0.0.5:4840": { "userName",
   "password" } }` — passed with `--credentials-file`. They are never in the AAS or the read list. An MQTT broker login
   goes in the same file under the broker's address (1.1.0 and later).
+- **A login is used only for its own address (1.6.0).** The read list names a login (`credentialRef`, the address in
+  AAS Studio 2.8.0 and later); the collector uses it only when that entry's `endpoint` is the same scheme, host and port
+  (letter case, a trailing slash, a path and a default port written or left out make no difference). Otherwise the
+  interface does not open — its status shows `credential … is for another address` — and nothing is sent. A login kept
+  under a name instead of an address lists the addresses it is for:
+  `{ "line1-plc": { "userName": "…", "password": "…", "endpoints": ["opc.tcp://10.0.0.5:4840"] } }`.
+- **OPC UA security (1.6.0)**: an entry opens only with mode `None`, `Sign` or `SignAndEncrypt`.
+  `"opcua": { "minimumMode": "Sign" }` refuses entries weaker than that (default `"None"` — no change; `"Sign"` or
+  stronger is advised on a plant network). A user name and password are not sent over mode `None`, where they cross the
+  network readable, unless `"opcua": { "allowPasswordOverNone": true }` — a PLC that offers user sign-in only without
+  channel security needs that setting before upgrading to 1.6.0.
+- **A broken file** (`edge.json`, the credentials file) is reported by line and column only, never by its content.
 - **OPC UA certificates**: the collector makes its own certificate in `<state>/opcua-pki`. A server certificate it has
   never seen is refused and kept in `<state>/opcua-pki/rejected`; move it to `trusted/certs` to trust it, or set
   `"opcua": { "trustFirstUse": true }`. The OPC UA server must trust the collector's certificate too.
@@ -147,7 +165,13 @@ stay.
   never counters, states or text. An unchanged value is sent again every `"resendMs"` (default 300 000, 5 minutes) so it
   still shows as received. Measured on a PLC simulator, 6 tags every second for 5 minutes: polling 1 794 values
   (283 KB), subscribe 729 (130 KB, −54 %), subscribe with deadband 1.0 436 (88 KB, −69 %). The default stays `"poll"`.
-- A batch the server refuses as malformed goes to `<state>/refused` for a person to look at.
+- A batch the server refuses as malformed goes to `<state>/refused` for a person to look at. So does a queue file that
+  cannot be read as a batch (1.6.0) — sending goes on with the next one, and the status counts it (`corruptBatches`).
+- **What the server sends is checked (1.6.0)**: limits from registration (`maxSamplesPerBatch` 1–50 000) and the read
+  list's `pollSeconds` (5–3600) take their default when out of range; read intervals below `"minIntervalMs"` (default
+  100) are read at that, above a day at a day; a read list naming more than 1 000 interfaces or 50 000 tags, or of the
+  wrong shape, is refused and the list in use keeps reading. Each such case is one log line. `Retry-After` waits at most
+  15 minutes; one request ends within 60 s and an answer larger than 1 MiB is cut off.
 - A revoked device stops sending by itself and keeps its queue; it never registers again on its own.
 - Update notices (optional): with `"update": { "manifestUrl": "https://…", "publicKey": "<release key>" }` it reports a
   newer signed release in the log and the next batch's status. It downloads and installs nothing — install the new

@@ -8,6 +8,9 @@
  * Important: through a proxy, an HTTP CONNECT tunnel to the server's host by name, then TLS end to end over it — the
  *    proxy carries bytes and cannot read or change a batch. Allow-lists on the proxy name the server host.
  * Important: no redirects are followed — a 3xx is an answer like any other, never a reason to send a batch elsewhere.
+ * Important: a request ends within its deadline (1.6.0, default 60 s, proxy tunnel included). `timeoutMs` alone is the
+ *    time a socket may stay silent, so an answer trickling in a byte at a time held one sending round — and with it all
+ *    sending — for as long as it went on. An answer larger than 1 MiB is cut off as soon as it passes the limit.
  */
 import { createHash, createPrivateKey, randomBytes, sign, type KeyObject } from 'node:crypto';
 import { request as httpRequest, type IncomingMessage } from 'node:http';
@@ -31,6 +34,8 @@ export interface EdgeHttpOptions {
   /** PEM of a private CA the server certificate is issued by */
   ca?: string;
   timeoutMs?: number;
+  /** The whole request, answer included, ends after this long (ms, default 60 000) — 1.6.0 */
+  deadlineMs?: number;
   now?: () => number;
   /** Every answer to a signed request: when it was sent and received (ms) and its headers — health.ts ServerLink */
   onAnswer?: (sentAt: number, receivedAt: number, headers: Record<string, string>) => void;
@@ -117,7 +122,21 @@ export class EdgeHttp {
     return this.send(url, 'GET', {}, new Uint8Array());
   }
 
-  private async send(url: URL, method: string, headers: Record<string, string>, bytes: Uint8Array): Promise<EdgeResponse> {
+  private send(url: URL, method: string, headers: Record<string, string>, bytes: Uint8Array): Promise<EdgeResponse> {
+    const deadlineMs = this.options.deadlineMs ?? 60_000;
+    let cut: (() => void) | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        cut?.();
+        reject(new Error(`no complete answer in ${deadlineMs} ms`));
+      }, deadlineMs);
+    });
+    return Promise.race([this.exchange(url, method, headers, bytes, (end) => (cut = end)), expired]).finally(() => clearTimeout(timer));
+  }
+
+  /** One request and its answer; `onCut` receives what ends it early (the deadline) */
+  private async exchange(url: URL, method: string, headers: Record<string, string>, bytes: Uint8Array, onCut: (cut: () => void) => void): Promise<EdgeResponse> {
     const timeoutMs = this.options.timeoutMs ?? 30_000;
     const tls = url.protocol === 'https:';
     let agent: HttpsAgent | false = false;
@@ -131,6 +150,7 @@ export class EdgeHttp {
     const send = tls ? httpsRequest : httpRequest;
     return new Promise<EdgeResponse>((resolve, reject) => {
       const request = send(url, { method, headers, agent, timeout: timeoutMs, ...(tls && this.options.ca && !this.proxy ? { ca: this.options.ca } : {}) });
+      onCut(() => request.destroy());
       request.on('timeout', () => request.destroy(new Error(`no answer in ${timeoutMs} ms`)));
       request.on('error', reject);
       request.on('response', (response) => {
@@ -138,7 +158,10 @@ export class EdgeHttp {
         let size = 0;
         response.on('data', (chunk: Buffer) => {
           size += chunk.length;
-          if (size <= MAX_RESPONSE_BYTES) chunks.push(chunk);
+          if (size <= MAX_RESPONSE_BYTES) return void chunks.push(chunk);
+          const error = new Error(`answer larger than ${MAX_RESPONSE_BYTES} bytes — cut off`);
+          reject(error);
+          request.destroy(error);
         });
         response.on('end', () => {
           const raw = Buffer.concat(chunks).toString('utf8');
