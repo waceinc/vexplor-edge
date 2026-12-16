@@ -1,5 +1,7 @@
 # The Windows package installed as a real service on a CI runner (.github/workflows/ci.yml, job "windows") - install,
 # run as LocalService, send to a stand-in server, restart after the program is killed, stop, upgrade, uninstall.
+# 1.6.0: the data folder is made beforehand as an ordinary user would (owned by Users, with rights of their own on it
+# and inside it); the install must take it over.
 # Windows PowerShell 5.1, elevated. A Mac or Linux machine cannot run this; the CI result is the measurement.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File test\windows\service-smoke.ps1 -Package out\build\win-x64\vexplor-edge-<version>
@@ -28,6 +30,12 @@ function Wait-Until([scriptblock]$condition, [int]$seconds, [string]$what) {
   Write-Host "[OK] $what"
 }
 
+# Rules in a folder's or file's ACL that name a SID, and its owner
+function Get-Rules([string]$path, [string]$sid) {
+  @((Get-Acl -LiteralPath $path).Access | Where-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -eq $sid })
+}
+function Get-Owner([string]$path) { (Get-Acl -LiteralPath $path).GetOwner([Security.Principal.SecurityIdentifier]).Value }
+
 function Invoke-Installer([string]$installer, [string[]]$arguments) {
   & $shell -NoProfile -ExecutionPolicy Bypass -File $installer @arguments
   if ($LASTEXITCODE -ne 0) { throw "[FAIL] $installer $arguments (exit code $LASTEXITCODE)" }
@@ -40,8 +48,26 @@ try {
   $base = "http://127.0.0.1:$((Get-Content -LiteralPath $portFile -Raw).Trim())"
   $seen = { Invoke-RestMethod -UseBasicParsing -Uri "$base/_seen" }
 
+  # As an ordinary user could before the install: the folder and a file in it, owned by Users, full rights for Users
+  $usersSid = 'S-1-5-32-545'
+  New-Item -ItemType Directory -Force -Path (Join-Path $data 'state') | Out-Null
+  $planted = Join-Path $data 'state\planted.txt'
+  [System.IO.File]::WriteAllText($planted, 'x')
+  foreach ($path in $data, (Join-Path $data 'state'), $planted) {
+    & icacls $path /grant '*S-1-5-32-545:F' /Q | Out-Null
+    & icacls $path /setowner '*S-1-5-32-545' /Q | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "[FAIL] could not prepare $path" }
+  }
+  Check ((Get-Owner $data) -eq $usersSid) 'data folder made beforehand, owned by Users'
+
   Invoke-Installer (Join-Path $Package 'install.ps1') @('-Server', $base, '-Code', 'CI00-TEST-CODE', '-Name', 'windows ci')
   Check ((& $seen).register -eq 1) 'registered once with the code'
+
+  $key = Join-Path $data 'state\identity.json'
+  foreach ($path in $data, (Join-Path $data 'state'), $planted, $key) {
+    Check ((Get-Owner $path) -eq 'S-1-5-32-544') "owned by Administrators after install: $path"
+    Check ((Get-Rules $path $usersSid).Count -eq 0) "Users have no rule on $path"
+  }
 
   $service = Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceId'"
   Check ($service.State -eq 'Running') 'service running'
@@ -70,7 +96,12 @@ try {
   (Get-Service -Name $ServiceId).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
   Check ($null -eq (Get-Process -Name 'vexplor-edge' -ErrorAction SilentlyContinue)) 'stopped with the service (Ctrl+C), no program left running'
 
+  # The same on -Upgrade: rights someone gave themselves on an installed collector are taken back
+  & icacls $key /grant '*S-1-5-32-545:R' /Q | Out-Null
+  Check ((Get-Rules $key $usersSid).Count -gt 0) 'a rule for Users added to the key before the upgrade'
   Invoke-Installer (Join-Path $Package 'install.ps1') @('-Upgrade')
+  Check ((Get-Rules $key $usersSid).Count -eq 0) 'upgrade removed the rule for Users from the key'
+  Check ((Get-Owner $data) -eq 'S-1-5-32-544') 'upgrade kept Administrators as owner'
   Check ((Get-Service -Name $ServiceId).Status -eq 'Running') 'upgrade restarted the service'
   Check ((& $seen).register -eq 1) 'upgrade kept the registration'
   $version = & (Join-Path $program 'vexplor-edge.exe') --version

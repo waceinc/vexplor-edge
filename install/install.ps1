@@ -18,6 +18,11 @@
 #    are the same whatever WinSW's configuration format does.
 # Important: accounts are given by SID (S-1-5-18 SYSTEM, S-1-5-32-544 Administrators, S-1-5-19 LocalService) - the names
 #    are translated on non-English Windows and icacls would fail there.
+# Important: the data folder is taken over before rights are granted (1.6.0), on install and on -Upgrade. Windows lets
+#    any user make a folder in C:\ProgramData and makes them its owner, and an owner can always change the rights - so
+#    a folder someone made before the install would have stayed theirs, with the key and the PLC passwords in it. Now
+#    the owner becomes Administrators for the folder and everything in it, the folder's own rules are replaced as a
+#    whole (not added to) and every rule below it is reset to the folder's, then the rights below are granted.
 # Important: files are written as UTF-8 without a byte order mark. Windows PowerShell 5.1 adds one with
 #    "Set-Content -Encoding UTF8"; the collector strips it since 1.2.0, older versions would refuse the file.
 [CmdletBinding(DefaultParameterSetName = 'Install')]
@@ -81,6 +86,30 @@ function Set-EdgeService {
   Invoke-Checked 'sc.exe failureflag' { sc.exe failureflag $ServiceId 1 | Out-Null }
 }
 
+function Protect-DataFolder {
+  New-Item -ItemType Directory -Force -Path $data | Out-Null
+  Invoke-Checked 'icacls /setowner (data)' { icacls $data /setowner '*S-1-5-32-544' /T /Q | Out-Null }
+  # The folder's rules as a whole, in one write: no moment with the rules ProgramData would pass down
+  $acl = New-Object System.Security.AccessControl.DirectorySecurity
+  $acl.SetAccessRuleProtection($true, $false)
+  foreach ($rule in @(@('S-1-5-18', 'FullControl'), @('S-1-5-32-544', 'FullControl'), @('S-1-5-19', 'ReadAndExecute'))) {
+    $sid = New-Object System.Security.Principal.SecurityIdentifier $rule[0]
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid, $rule[1], 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+  }
+  Set-Acl -LiteralPath $data -AclObject $acl
+  # Everything below takes the folder's rules only - rules someone set on a file or folder inside are removed
+  foreach ($item in @(Get-ChildItem -LiteralPath $data -Force)) {
+    Invoke-Checked "icacls /reset ($($item.Name))" { icacls $item.FullName /reset /T /Q | Out-Null }
+  }
+  New-Item -ItemType Directory -Force -Path (Join-Path $data 'state'), (Join-Path $data 'logs') | Out-Null
+  # Configuration readable by the service, written only by administrators; state and logs writable by the service
+  foreach ($writable in 'state', 'logs') {
+    Invoke-Checked "icacls ($writable)" { icacls (Join-Path $data $writable) /grant:r '*S-1-5-19:(OI)(CI)M' | Out-Null }
+  }
+  $owner = (Get-Acl -LiteralPath $data).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+  if ($owner -ne 'S-1-5-32-544') { Fail "$data is still owned by $owner - remove the folder and install again" }
+}
+
 function Start-EdgeService {
   Start-Service -Name $ServiceId
   (Get-Service -Name $ServiceId).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
@@ -112,6 +141,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Uninstall') {
 if ($PSCmdlet.ParameterSetName -eq 'Upgrade') {
   if (-not (Test-Path -LiteralPath $config)) { Fail "not installed ($config is missing) - install with -Server and -Code" }
   $service = Stop-EdgeService
+  Protect-DataFolder
   Copy-Program $here
   if ($service) { Set-EdgeService; Start-EdgeService }
   $version = & (Join-Path $program 'vexplor-edge.exe') --version
@@ -125,14 +155,9 @@ foreach ($value in $Server, $Code, $Proxy, $Name) {
 }
 
 $service = Stop-EdgeService
-New-Item -ItemType Directory -Force -Path $program, $data, (Join-Path $data 'state'), (Join-Path $data 'logs') | Out-Null
+New-Item -ItemType Directory -Force -Path $program | Out-Null
+Protect-DataFolder
 Copy-Program $here
-
-# Configuration readable by the service, written only by administrators; state and logs writable by the service
-Invoke-Checked 'icacls (data)' { icacls $data /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-19:(OI)(CI)RX' | Out-Null }
-foreach ($writable in 'state', 'logs') {
-  Invoke-Checked "icacls ($writable)" { icacls (Join-Path $data $writable) /grant:r '*S-1-5-19:(OI)(CI)M' | Out-Null }
-}
 
 $settings = [ordered]@{ server = $Server; stateDir = (Join-Path $data 'state'); name = $Name }
 if ($Proxy) { $settings.proxy = $Proxy }

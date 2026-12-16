@@ -45,6 +45,22 @@ describe('the Windows installer scripts', () => {
     for (const line of icacls) expect(line).not.toMatch(/(SYSTEM|Administrators|LOCAL SERVICE):/i);
   });
 
+  it('takes the data folder over before granting rights — on install and on -Upgrade (1.6.0)', () => {
+    const code = read('install/install.ps1')
+      .split('\n')
+      .filter((line) => !line.trim().startsWith('#'))
+      .join('\n');
+    // A folder someone made before the install belongs to them: the owner becomes Administrators, every rule below it is
+    // reset, and the folder's own rules are replaced as a whole (not added to)
+    expect(code).toMatch(/icacls \$data \/setowner '\*S-1-5-32-544' \/T/);
+    expect(code).toContain('SetAccessRuleProtection($true, $false)');
+    expect(code).toMatch(/\/reset \/T/);
+    const calls = code.match(/^\s*Protect-DataFolder\s*$/gm) ?? [];
+    expect(calls).toHaveLength(2);
+    const upgrade = code.slice(code.indexOf("ParameterSetName -eq 'Upgrade'"));
+    expect(upgrade.indexOf('Protect-DataFolder')).toBeLessThan(upgrade.indexOf('exit 0'));
+  });
+
   it('writes edge.json without a byte order mark and calls sc.exe, never the sc alias (Set-Content)', () => {
     const text = read('install/install.ps1');
     const code = text

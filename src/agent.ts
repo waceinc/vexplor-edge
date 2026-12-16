@@ -7,39 +7,36 @@
  *    device stops by itself and keeps its queue.
  * Important: an outage costs no samples. Reading goes on while the server is unreachable; batches wait on disk and are
  *    sent in order with the same bootId and seq once it answers (the server stores each once).
+ * Important: what the server sends is checked before it is used (1.6.0, bounds.ts) — the registration answer, the
+ *    limits kept in identity.json and every read list.
  */
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 
 import type { ProtocolReader } from '@aas/collector';
+import type { Credential } from './address.js';
+import { boundedLimits, codeOf, readListOf, registrationOf, type ReadList } from './bounds.js';
 import type { EdgeConfig } from './config.js';
 import { HostMonitor, ServerLink, type HostProbe } from './health.js';
 import { EdgeHttp, signerOf, type Signer } from './http.js';
 import { loadOrCreateIdentity, saveIdentity, type Identity } from './identity.js';
 import { DiskQueue, type Batch } from './queue.js';
 import { InterfaceLink, type ReconnectPolicy } from './link.js';
-import { openReader, type ReadListInterface, type Sample } from './readers.js';
+import { openReader, type Sample } from './readers.js';
 import { Sender } from './sender.js';
-import { checkRelease, type ReleaseManifest } from './update.js';
+import { lookForRelease, type ReleaseManifest } from './update.js';
 import { EDGE_VERSION } from './version.js';
 
 export interface AgentOptions {
   config: EdgeConfig;
-  credentials: Map<string, { userName: string; password: string }>;
+  credentials: ReadonlyMap<string, Credential>;
   log?: (line: string) => void;
   now?: () => Date;
   /** Reconnecting to equipment (link.ts) — the defaults are what a release runs with */
   reconnect?: Partial<ReconnectPolicy>;
   /** How the PC is measured for `status.host` (health.ts) — a fake in tests */
   hostProbe?: HostProbe;
-}
-
-interface ReadList {
-  revision: string;
-  state: 'pending-approval' | 'approved' | 'paused';
-  pollSeconds: number;
-  interfaces: ReadListInterface[];
 }
 
 const HEARTBEAT_MS = 60_000;
@@ -87,6 +84,11 @@ export class EdgeAgent {
     this.log = options.log ?? (() => undefined);
     this.startedAt = this.now().toISOString();
     this.identity = loadOrCreateIdentity(config.stateDir);
+    // Limits a server sent before 1.6.0 were stored unchecked — checked again on every start
+    const notes: string[] = [];
+    const limits = boundedLimits(this.identity.limits, notes);
+    if (limits) this.identity = { ...this.identity, limits };
+    if (notes.length > 0) this.log(`stored limits out of range, using: ${notes.join('; ')}`);
     // The line to the server is measured on the answers the edge gets anyway — no request is made for it
     const link = new ServerLink();
     this.host = new HostMonitor(config.stateDir, link.clock, options.hostProbe);
@@ -115,11 +117,11 @@ export class EdgeAgent {
       // The PC's name goes along, so a person can tell collectors apart on the server's screen
       device: { name: this.options.config.name, hostname: hostname().slice(0, 200), software: SOFTWARE },
     });
-    const body = answer.body as { deviceId?: string; registeredAt?: string; limits?: Identity['limits']; code?: string; server?: { signatures?: unknown } } | undefined;
-    if (answer.status !== 201 || !body?.deviceId) throw new Error(`registration refused: ${answer.status} ${body?.code ?? ''}`.trim());
-    // Absent means Ed25519 only (contract §2.1) — the server did not take the second key
-    const signatures = Array.isArray(body.server?.signatures) ? body.server.signatures.filter((s): s is string => typeof s === 'string') : ['ed25519'];
-    this.identity = { ...this.identity, deviceId: body.deviceId, serverSignatures: signatures, ...(body.registeredAt ? { registeredAt: body.registeredAt } : {}), ...(body.limits ? { limits: body.limits } : {}) };
+    const notes: string[] = [];
+    const body = answer.status === 201 ? registrationOf(answer.body, notes) : undefined;
+    if (!body) throw new Error(`registration refused: ${answer.status} ${codeOf(answer.body)}`.trim());
+    if (notes.length > 0) this.log(`registration limits out of range, using: ${notes.join('; ')}`);
+    this.identity = { ...this.identity, deviceId: body.deviceId, serverSignatures: body.signatures, ...(body.registeredAt ? { registeredAt: body.registeredAt } : {}), ...(body.limits ? { limits: body.limits } : {}) };
     saveIdentity(this.options.config.stateDir, this.identity);
     return this.identity;
   }
@@ -128,7 +130,8 @@ export class EdgeAgent {
   async approvalState(): Promise<ReadList['state'] | undefined> {
     try {
       const answer = await this.http.request(this.signer(), 'GET', '/edge/v1/read-list', undefined, {});
-      return answer.status === 200 ? (answer.body as ReadList).state : undefined;
+      const checked = answer.status === 200 ? readListOf(answer.body, this.options.config.minIntervalMs) : undefined;
+      return checked && 'list' in checked ? checked.list.state : undefined;
     } catch {
       return undefined;
     }
@@ -149,17 +152,10 @@ export class EdgeAgent {
   async checkUpdate(): Promise<void> {
     const update = this.options.config.update;
     if (!update || this.stopped) return;
-    try {
-      const answer = await this.http.getJson(update.manifestUrl);
-      if (answer.status !== 200) return this.log(`update manifest: HTTP ${answer.status}`);
-      const result = checkRelease(answer.body, update.publicKey, SOFTWARE.version);
-      if (result.state === 'rejected') return this.log(`update manifest ignored: ${result.reason}`);
-      if (result.state === 'available' && result.release.version !== this.updateAvailable?.version) {
-        this.updateAvailable = result.release;
-        this.log(`update available: ${result.release.version} — install it with the installer after approval; this edge does not install it`);
-      }
-    } catch (error) {
-      this.log(`update manifest not reachable: ${(error as Error).message}`);
+    const release = await lookForRelease(this.http, update, SOFTWARE.version, this.log);
+    if (release && release.version !== this.updateAvailable?.version) {
+      this.updateAvailable = release;
+      this.log(`update available: ${release.version} — install it with the installer after approval; this edge does not install it`);
     }
   }
 
@@ -180,12 +176,16 @@ export class EdgeAgent {
     if (this.stopped) return;
     try {
       const answer = await this.http.request(this.signer(), 'GET', '/edge/v1/read-list', undefined, this.list ? { 'if-none-match': `"${this.list.revision}"` } : {});
-      if (answer.status === 200) {
-        const next = answer.body as ReadList;
+      const checked = answer.status === 200 ? readListOf(answer.body, this.options.config.minIntervalMs) : undefined;
+      if (checked && 'refused' in checked) {
+        this.log(`read list refused: ${checked.refused} — the list in use stays, asking again later`);
+      } else if (checked) {
+        const next = checked.list;
+        if (checked.notes.length > 0) this.log(`read list ${next.revision}: values out of range, using: ${checked.notes.join('; ')}`);
         if (next.revision !== this.list?.revision) await this.apply(next);
         this.list = next;
       } else if (answer.status === 401 || answer.status === 403) {
-        await this.halt(`read list refused: ${answer.status} ${(answer.body as { code?: string } | undefined)?.code ?? ''}`.trim());
+        await this.halt(`read list refused: ${answer.status} ${codeOf(answer.body)}`.trim());
         return;
       }
     } catch (error) {
@@ -275,7 +275,7 @@ export class EdgeAgent {
 
   /** Samples not yet handed to the server: still buffered, or in batches queued on disk */
   get pending(): number {
-    return this.buffer.length + this.queue.files().reduce((sum, name) => sum + this.queue.read(name).samples.length, 0);
+    return this.buffer.length + this.queue.files().reduce((sum, name) => sum + (this.queue.peek(name)?.samples.length ?? 0), 0);
   }
 
   status(): Record<string, unknown> {
@@ -283,6 +283,8 @@ export class EdgeAgent {
       startedAt: this.startedAt,
       queuedBatches: this.queue.size,
       droppedBatches: this.queue.dropped,
+      // 1.6.0: queue files that could not be read as a batch, moved to refused/ — an optional field an older server ignores
+      ...(this.queue.corrupt > 0 ? { corruptBatches: this.queue.corrupt } : {}),
       software: SOFTWARE,
       interfaces: this.links.map((link) => link.status()),
       ...(this.updateAvailable ? { updateAvailable: this.updateAvailable.version } : {}),

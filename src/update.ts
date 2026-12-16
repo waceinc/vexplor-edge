@@ -16,6 +16,7 @@
 import { createPublicKey, verify } from 'node:crypto';
 
 import { canonicalJson } from '@aas/core';
+import type { EdgeHttp } from './http.js';
 
 export interface ReleaseManifest {
   schema: 'vexplor.edgeRelease/1';
@@ -62,4 +63,18 @@ export function checkRelease(raw: unknown, publicKey: string, currentVersion: st
   if (!newer(manifest['version'] as string, currentVersion)) return { state: 'current' };
   const { signature: _signature, ...release } = manifest;
   return { state: 'available', release: release as unknown as ReleaseManifest };
+}
+
+/** One look at the release manifest: a newer signed release, or undefined with the reason logged — never throws */
+export async function lookForRelease(http: Pick<EdgeHttp, 'getJson'>, update: { manifestUrl: string; publicKey: string }, version: string, log: (line: string) => void): Promise<ReleaseManifest | undefined> {
+  try {
+    const answer = await http.getJson(update.manifestUrl);
+    if (answer.status !== 200) return void log(`update manifest: HTTP ${answer.status}`);
+    const result = checkRelease(answer.body, update.publicKey, version);
+    if (result.state === 'rejected') return void log(`update manifest ignored: ${result.reason}`);
+    return result.state === 'available' ? result.release : undefined;
+  } catch (error) {
+    log(`update manifest not reachable: ${(error as Error).message}`);
+    return undefined;
+  }
 }

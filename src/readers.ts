@@ -6,7 +6,10 @@
  * Important: the read list is the whole truth about what to read. A device without an approved list reads nothing;
  *    tags are grouped by their interval (a tag's own intervalMs overrides the interface's).
  * Important: a reading that has not arrived yet (`pending`) makes no sample — no fake value in the time series.
- * Important: a login (`credentialRef`) is looked up in the credentials file for OPC UA and, since 1.1.0, MQTT.
+ * Important: a login (`credentialRef`) is looked up in the credentials file for OPC UA and, since 1.1.0, MQTT — and since
+ *    1.6.0 it is used only when the interface's endpoint is the login's own address (address.ts).
+ * Important: OPC UA opens only with mode None, Sign or SignAndEncrypt, never weaker than `opcua.minimumMode`, and sends a
+ *    password over mode None only with `opcua.allowPasswordOverNone` (1.6.0).
  * Important: an MQTT tag may name the value it takes from a JSON message (`fields.vxp_payloadPath`, since 1.4.0 — AAS
  *    Studio 2.13.0). The reader is asked for `<topic>#payload=<path>` and the picked value is typed for the tag, exactly as
  *    the server's own collector does (@aas/collector `readSourceOf` · `propertyValue`); a path that finds nothing is a
@@ -16,6 +19,8 @@
  *    failed reads (and the link's reconnect), not a failed open.
  */
 import { propertyValue, readSourceOf, type AidInterface, type ProtocolReader, type ReadResult } from '@aas/collector';
+import { credentialFor, type Credential } from './address.js';
+import { OPCUA_MODES, type OpcUaMode } from './config.js';
 
 export interface ReadListTag {
   tagId: string;
@@ -41,8 +46,21 @@ export interface ReadListInterface {
 export type Sample = { tagId: string; observedAt: string; receivedAt: string; value: number | string | boolean | null; quality?: string; error?: string };
 
 export interface OpenOptions {
-  credentials: Map<string, { userName: string; password: string }>;
-  opcua: { pkiDir: string; trustFirstUse: boolean };
+  credentials: ReadonlyMap<string, Credential>;
+  /** minimumMode (default None) and allowPasswordOverNone (default false) since 1.6.0 */
+  opcua: { pkiDir: string; trustFirstUse: boolean; minimumMode?: OpcUaMode; allowPasswordOverNone?: boolean };
+}
+
+/** The OPC UA channel mode an interface may open with — throws for an unknown mode or one below the minimum */
+function opcuaModeOf(iface: ReadListInterface, options: OpenOptions['opcua'], withPassword: boolean): OpcUaMode {
+  const mode = iface.security.mode as OpcUaMode;
+  if (!OPCUA_MODES.includes(mode)) throw new Error(`OPC UA security mode ${JSON.stringify(iface.security.mode.slice(0, 40))} is not None, Sign or SignAndEncrypt — not opened`);
+  const minimum = options.minimumMode ?? 'None';
+  if (OPCUA_MODES.indexOf(mode) < OPCUA_MODES.indexOf(minimum)) throw new Error(`OPC UA security mode ${mode} is weaker than opcua.minimumMode ${minimum} on this PC — not opened`);
+  if (mode === 'None' && withPassword && options.allowPasswordOverNone !== true) {
+    throw new Error('OPC UA security mode None would send the password readable on the network — not opened (set opcua.allowPasswordOverNone on this PC to allow it)');
+  }
+  return mode;
 }
 
 /**
@@ -73,11 +91,9 @@ export function toAidInterface(iface: ReadListInterface): AidInterface {
 /** Opens a reader for one interface; throws with a reason the status block reports */
 export async function openReader(iface: ReadListInterface, options: OpenOptions): Promise<ProtocolReader> {
   if (iface.protocol === 'OPCUA') {
+    const user = credentialFor(iface, options.credentials);
+    const mode = opcuaModeOf(iface, options.opcua, user !== undefined);
     const { OpcUaReader } = await import('@aas/opcua');
-    const ref = iface.security.credentialRef;
-    const user = ref ? options.credentials.get(ref) : undefined;
-    if (ref && !user) throw new Error(`no credential named ${ref} in the credentials file`);
-    const mode = iface.security.mode as 'None' | 'Sign' | 'SignAndEncrypt';
     return OpcUaReader.connect({
       endpoint: iface.endpoint,
       ...(mode !== 'None' ? { security: { mode, ...(iface.security.policy ? { policy: iface.security.policy } : {}) } } : {}),
@@ -91,26 +107,13 @@ export async function openReader(iface: ReadListInterface, options: OpenOptions)
   if (iface.protocol === 'MC') return (await import('@aas/fieldbus')).McReader.connect(toAidInterface(iface));
   if (iface.protocol === 'XGT') return (await import('@aas/fieldbus')).XgtReader.connect(toAidInterface(iface));
   if (iface.protocol === 'MQTT') {
-    const ref = iface.security.credentialRef;
-    const user = ref ? options.credentials.get(ref) : undefined;
-    if (ref && !user) throw new Error(`no credential named ${ref} in the credentials file`);
+    const user = credentialFor(iface, options.credentials);
     const { MqttReader } = await import('@aas/fieldbus');
-    if (!user) return MqttReader.connect(toAidInterface(iface));
-    // Important: the login goes into the address only for the connection, in memory on this PC — the read list never
-    //    carries it (AAS Studio 2.8.0 lists `credentialRef` only). This form works with every @aas/fieldbus release.
-    //    The reader handed back reports the listed address, so no log or status line can show the password.
-    const reader = await MqttReader.connect({ ...toAidInterface(iface), base: withLogin(iface.endpoint, user) });
-    return { base: iface.endpoint, read: (sources) => reader.read(sources), close: () => reader.close() };
+    // Important: the login goes to the reader apart from the address (1.6.0, @aas/fieldbus 2.8.0 and later) — never into
+    //    a URL that a log or an error could one day show. The read list never carries it (`credentialRef` only).
+    return MqttReader.connect(toAidInterface(iface), user ? { user } : {});
   }
   throw new Error(`${iface.protocol} is not read by this edge yet`);
-}
-
-/** An mqtt:// or mqtts:// address with a user name and password in it — percent-encoded, as the reader decodes it */
-export function withLogin(endpoint: string, user: { userName: string; password: string }): string {
-  const url = new URL(endpoint.replace(/^mqtt(s?):/i, 'http$1:'));
-  url.username = user.userName;
-  url.password = user.password;
-  return url.toString().replace(/^http(s?):/i, 'mqtt$1:').replace(/\/$/, endpoint.endsWith('/') ? '/' : '');
 }
 
 /** Tags of an interface grouped by their effective interval */

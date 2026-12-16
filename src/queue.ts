@@ -13,6 +13,9 @@
  * Important: on Windows a file can be held open for a moment by antivirus or the indexer (1.2.0). Renames and deletes are
  *    retried briefly (fsretry.ts); a sent batch whose file stays held is remembered as sent — never sent again — and
  *    deleted on a later look. No clean-up step may throw out of the queue.
+ * Important: a file that cannot be read as a batch is set aside (1.6.0). It moves to refused/ and is counted
+ *    (`corruptBatches` in the status), and sending goes on with the next one. Before, the oldest file being broken (a
+ *    disk error, a cut-off write, antivirus) made every round fail on it, and nothing was sent until it aged out.
  */
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -27,6 +30,13 @@ export interface Batch {
   createdAt: string;
   samples: { tagId: string; observedAt: string; receivedAt: string; value: number | string | boolean | null; quality?: string; error?: string }[];
   status?: Record<string, unknown>;
+}
+
+/** The shape the queue writes — what a file must have to be sent */
+function isBatch(value: unknown): value is Batch {
+  if (typeof value !== 'object' || value === null) return false;
+  const batch = value as Record<string, unknown>;
+  return batch['schema'] === 'vexplor.edge.batch/1' && typeof batch['bootId'] === 'string' && typeof batch['seq'] === 'number' && typeof batch['createdAt'] === 'string' && typeof batch['readListRevision'] === 'string' && Array.isArray(batch['samples']);
 }
 
 /** The creation time from a queue file name (nameOf) — no file is opened to judge its age */
@@ -49,6 +59,8 @@ export class DiskQueue {
   private readonly queueDir: string;
   private readonly refusedDir: string;
   dropped = 0;
+  /** Files set aside because they could not be read as a batch (1.6.0) */
+  corrupt = 0;
   /** Batches that could not be written, by the name they would have on disk — sent from here */
   private readonly memory = new Map<string, Batch>();
   /** The last failed write, kept after writing works again (like lastSendError) */
@@ -176,6 +188,26 @@ export class DiskQueue {
     const held = this.memory.get(name);
     if (held) return held;
     return JSON.parse(readFileSync(join(this.queueDir, name), 'utf8')) as Batch;
+  }
+
+  /** A batch, or undefined when its file cannot be read as one — nothing is moved */
+  peek(name: string): Batch | undefined {
+    try {
+      const batch: unknown = this.read(name);
+      return isBatch(batch) ? batch : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** The next batch to send, or undefined after setting a file that is not one aside to refused/ (1.6.0) */
+  take(name: string): Batch | undefined {
+    const batch = this.peek(name);
+    if (batch) return batch;
+    this.corrupt += 1;
+    this.options.log?.(`queue: ${name} is not a readable batch — moved to refused/, sending goes on with the next one`);
+    this.refuse(name);
+    return undefined;
   }
 
   done(name: string): void {

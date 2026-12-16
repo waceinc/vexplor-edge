@@ -793,6 +793,9 @@ Every key (restart after a change):
 | `opcua.mode` | `"poll"` | `"poll"` (read every interval) or `"subscribe"` (changes only, §13) |
 | `opcua.deadband` | `0` | Subscribe: absolute deadband for analog tags |
 | `opcua.resendMs` | `300000` | Subscribe: resend an unchanged value this often (5 min) |
+| `opcua.minimumMode` | `"None"` | The weakest OPC UA security mode a read list may ask for: `"None"`, `"Sign"` or `"SignAndEncrypt"` (1.6.0) |
+| `opcua.allowPasswordOverNone` | `false` | Send a user name and password over OPC UA mode `None`, readable on the network (1.6.0) |
+| `minIntervalMs` | `100` | The shortest read interval a read list may set; a shorter one is read at this (1.6.0) |
 | `flushIntervalMs` | `5000` | How often collected values become a batch (5 s — 12 a minute) |
 | `maxQueuedBatches` | `100000` | Batches kept on disk at most |
 | `maxQueueDays` | `30` | Days an unsent batch is kept |
@@ -830,6 +833,12 @@ The key is the collection link's address as written. An MQTT broker login goes i
 later, "Login required" in AAS Studio 2.8.0). Pass it at install with `--credentials-file credentials.json`; it is copied to `/etc/vexplor-edge/credentials.json`
 (readable by root and the service account only). If the named entry is missing, that machine does not connect and the
 screen shows "no credential named … in the credentials file".
+
+From collector 1.6.0 a login is used only for its own address: if the link's address is another scheme, host or port,
+the machine does not connect and the screen shows "credential … is for another address" (letter case, a trailing slash
+and a default port written or left out count as the same address). A login kept under a name lists its addresses —
+`"line1-plc": { "userName": "…", "password": "…", "endpoints": ["opc.tcp://10.0.0.5:4840"] }`. Over OPC UA mode `None` a
+password is sent only with `"opcua": { "allowPasswordOverNone": true }` in `edge.json`.
 
 ### 12-4. OPC UA certificates
 
